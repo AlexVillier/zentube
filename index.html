@@ -2213,6 +2213,7 @@
 
       currentVideoId = videoId;
       isOfflinePlaybackActive = true;
+      isMasterAudioBuffering = false;
       wasPlayingBeforeBackground = false;
       isUserPaused = false;
       hasCompletedCurrentVideo = false;
@@ -2718,6 +2719,7 @@
     let currentQualityIndex = 0;
     let activePlayerId = '1';
     let isHandoffInProgress = false;
+    let isMasterAudioBuffering = false;
     let pendingAbrSwapTarget = null;
     let abrFailedAttempts = new Map();
     let abrBlockedUntil = new Map();
@@ -3143,6 +3145,56 @@
       });
     }
 
+    function waitForVideoFrameAtTime(videoEl, targetTime, sessionId, expectedVideoId, timeoutMs = 5000) {
+      return new Promise((resolve) => {
+        let settled = false;
+        let timer = null;
+        let frameCallbackId = null;
+
+        const finish = (ready) => {
+          if (settled) return;
+          settled = true;
+          videoEl.removeEventListener('seeked', checkFrameReady);
+          videoEl.removeEventListener('loadeddata', checkFrameReady);
+          videoEl.removeEventListener('canplay', checkFrameReady);
+          if (timer) clearTimeout(timer);
+          if (frameCallbackId !== null && typeof videoEl.cancelVideoFrameCallback === 'function') {
+            videoEl.cancelVideoFrameCallback(frameCallbackId);
+          }
+          resolve(ready);
+        };
+
+        const checkFrameReady = () => {
+          if (!isPlaybackSessionActive(sessionId, expectedVideoId)) {
+            finish(false);
+            return;
+          }
+          if (videoEl.seeking || videoEl.readyState < 2 || Math.abs(videoEl.currentTime - targetTime) > 0.25) return;
+
+          if (typeof videoEl.requestVideoFrameCallback !== 'function') {
+            finish(true);
+            return;
+          }
+          if (frameCallbackId !== null) return;
+
+          frameCallbackId = videoEl.requestVideoFrameCallback((_, metadata) => {
+            frameCallbackId = null;
+            if (!isPlaybackSessionActive(sessionId, expectedVideoId)) {
+              finish(false);
+            } else {
+              finish(metadata.mediaTime >= Math.max(0, targetTime - 1));
+            }
+          });
+        };
+
+        timer = setTimeout(() => finish(false), timeoutMs);
+        videoEl.addEventListener('seeked', checkFrameReady);
+        videoEl.addEventListener('loadeddata', checkFrameReady);
+        videoEl.addEventListener('canplay', checkFrameReady);
+        checkFrameReady();
+      });
+    }
+
     const tabScrollPositions = {
       'feed-view': 0,
       'channels-view': 0,
@@ -3560,7 +3612,7 @@
           if (isUserPaused || hasCompletedCurrentVideo || document.hidden || isHandoffInProgress) return;
 
           const audioEl = document.getElementById('master-audio-element');
-          if (!audioEl || audioEl.paused || audioEl.ended || audioEl.seeking || audioEl.readyState < 2 || !audioEl.currentSrc) return;
+          if (!audioEl || audioEl.paused || audioEl.ended || audioEl.seeking || audioEl.readyState < 2 || !audioEl.currentSrc || isMasterAudioBuffering || videoEl.seeking) return;
 
           logVerbose('[Continuity] Active video paused while master audio playing; syncing to audio clock.');
           if (Math.abs(videoEl.currentTime - audioEl.currentTime) > 0.1) {
@@ -3709,6 +3761,7 @@
       });
 
       audioEl.addEventListener('waiting', () => {
+        isMasterAudioBuffering = true;
         if (isOfflinePlaybackActive || isUserPaused || hasCompletedCurrentVideo || !currentVideoId || !audioEl.currentSrc) return;
         const activeVideo = document.getElementById(`pingpong-video-${activePlayerId}`);
         if (activeVideo && !activeVideo.paused) {
@@ -3718,6 +3771,7 @@
       });
 
       audioEl.addEventListener('playing', () => {
+        isMasterAudioBuffering = false;
         if (!currentVideoId || !audioEl.currentSrc) return;
         const activeVideo = document.getElementById(`pingpong-video-${activePlayerId}`);
         if (activeVideo && activeVideo.currentSrc && !isUserPaused && !hasCompletedCurrentVideo && !document.hidden) {
@@ -3725,7 +3779,7 @@
             activeVideo.currentTime = audioEl.currentTime;
           }
           activeVideo.playbackRate = 1.0;
-          if (activeVideo.paused && activeVideo.readyState >= 2) {
+          if (activeVideo.paused && activeVideo.readyState >= 2 && !activeVideo.seeking) {
             activeVideo.play().then(() => hidePlayerLoader()).catch(() => {});
           } else {
             hidePlayerLoader();
@@ -4572,7 +4626,7 @@
     function syncVideoToMasterAudioClock() {
       const audioEl = document.getElementById('master-audio-element');
       const activeVideo = document.getElementById(`pingpong-video-${activePlayerId}`);
-      if (!currentVideoId || !audioEl || !activeVideo || !activeVideo.currentSrc || !audioEl.currentSrc || audioEl.paused || isUserPaused || hasCompletedCurrentVideo || document.hidden || isHandoffInProgress || isFsTransitionActive) return;
+      if (!currentVideoId || !audioEl || !activeVideo || !activeVideo.currentSrc || !audioEl.currentSrc || audioEl.paused || isUserPaused || hasCompletedCurrentVideo || document.hidden || isHandoffInProgress || isFsTransitionActive || isMasterAudioBuffering) return;
 
       if (audioEl.seeking || activeVideo.seeking || audioEl.readyState < 2) {
         if (!activeVideo.paused) activeVideo.pause();
@@ -4657,7 +4711,7 @@
         if (!isOfflinePlaybackActive && audioEl.paused && !isUserPaused && !hasCompletedCurrentVideo && !document.hidden && audioEl.currentTime > 0) {
           audioEl.play().catch(() => {});
         }
-        if (activeVideo && activeVideo.paused && activeVideo.currentSrc && activeVideo.readyState >= 2 && !audioEl.paused && !audioEl.seeking && !activeVideo.seeking && !isUserPaused && !hasCompletedCurrentVideo && !document.hidden) {
+        if (activeVideo && activeVideo.paused && activeVideo.currentSrc && activeVideo.readyState >= 2 && !audioEl.paused && !audioEl.seeking && !activeVideo.seeking && !isUserPaused && !hasCompletedCurrentVideo && !document.hidden && !isMasterAudioBuffering) {
           if (Math.abs(activeVideo.currentTime - audioEl.currentTime) > 0.08) {
             activeVideo.currentTime = audioEl.currentTime;
           }
@@ -4848,6 +4902,7 @@
       currentQualityIndex = 0;
       activePlayerId = '1';
       isHandoffInProgress = false;
+      isMasterAudioBuffering = false;
       pendingAbrSwapTarget = null;
       abrFailedAttempts.clear();
       abrBlockedUntil.clear();
@@ -5321,6 +5376,17 @@
         await stagingVideo.play();
         if (!isPlaybackSessionActive(sessionId, expectedVideoId)) {
           cleanupStagingElement(stagingVideo);
+          return;
+        }
+        const targetFrameReady = await waitForVideoFrameAtTime(stagingVideo, currentAudioTime, sessionId, expectedVideoId);
+        if (!isPlaybackSessionActive(sessionId, expectedVideoId)) {
+          cleanupStagingElement(stagingVideo);
+          return;
+        }
+        if (!targetFrameReady) {
+          logVerbose(`[ABR] Staging ${targetHeight}p did not present a frame at ${formatTime(currentAudioTime)}; keeping ${getFormatHeight(availableVideoFormats[currentQualityIndex])}p.`, 'warn');
+          cleanupStagingElement(stagingVideo);
+          recordAbrFailure(targetIndex);
           return;
         }
 
