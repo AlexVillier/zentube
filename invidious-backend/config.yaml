@@ -1,0 +1,29 @@
+db_host: db
+db_port: 5432
+db_name: invidious
+db_user: invidious
+db_pass: invidious_password
+
+# Server behavior
+proxy_videos: true
+local: true
+check_tables: true
+domain: localhost
+port: 3000
+
+# API & Account Configuration (Added for ZenTube Watch History Persistence)
+enable_api: true
+sign_in: true
+registration_enabled: true
+captcha: false
+
+# Database connection pool optimization for long media sessions
+db:
+  max_open_connections: 50
+  max_idle_connections: 20
+
+# Required cryptographic and companion service settings
+hmac_key: "b109f3835764b884090b8f1722883076a59560f78dcd70ad11f9746b1007831f"
+invidious_companion_key: "Abc123XYZ789qwe0"
+invidious_companion:
+  - private_url: "http://invidious-companion:8282/companion"

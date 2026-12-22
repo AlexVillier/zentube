@@ -1,0 +1,114 @@
+services:
+  db:
+    image: postgres:15-alpine
+    container_name: invidious_db
+    environment:
+      POSTGRES_DB: invidious
+      POSTGRES_USER: invidious
+      POSTGRES_PASSWORD: invidious_password
+    volumes:
+      - db_data:/var/lib/postgresql/data
+    restart: unless-stopped
+    networks:
+      - zentube_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U invidious -d invidious"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          cpus: '1.5'
+          memory: 1G
+        reservations:
+          cpus: '0.25'
+          memory: 256M
+
+  invidious-companion:
+    image: quay.io/invidious/invidious-companion:latest
+    container_name: invidious-companion
+    environment:
+      - SERVER_SECRET_KEY=Abc123XYZ789qwe0
+    restart: unless-stopped
+    networks:
+      - zentube_net
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 512M
+        reservations:
+          cpus: '0.1'
+          memory: 128M
+
+  invidious:
+    image: quay.io/invidious/invidious:latest
+    container_name: invidious
+    depends_on:
+      db:
+        condition: service_healthy
+      invidious-companion:
+        condition: service_started
+    volumes:
+      - ./config.yaml:/invidious/config/config.yaml:ro
+    environment:
+      INVIDIOUS_CONFIG: |
+        db:
+          host: db
+          port: 5432
+          dbname: invidious
+          user: invidious
+          password: invidious_password
+          max_open_connections: 50
+          max_idle_connections: 20
+        check_tables: true
+        enable_api: true
+        sign_in: true
+        registration_enabled: true
+        captcha: false
+        proxy_videos: true
+        local: true
+        domain: "proxy.villier.org"
+        https_only: true
+        hmac_key: "b109f3835764b884090b8f1722883076a59560f78dcd70ad11f9746b1007831f"
+        invidious_companion_key: "Abc123XYZ789qwe0"
+        invidious_companion:
+          - private_url: "http://invidious-companion:8282/companion"
+    restart: unless-stopped
+    networks:
+      - zentube_net
+    deploy:
+      resources:
+        limits:
+          cpus: '2.0'
+          memory: 1536M
+        reservations:
+          cpus: '0.5'
+          memory: 512M
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: zentube_caddy
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile
+      - ./logs/caddy:/var/log/caddy
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - invidious
+    restart: unless-stopped
+    networks:
+      - zentube_net
+
+volumes:
+  db_data:
+  caddy_data:
+  caddy_config:
+
+networks:
+  zentube_net:
+    driver: bridge
