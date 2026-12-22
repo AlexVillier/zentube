@@ -1570,7 +1570,7 @@
   <script src="https://accounts.google.com/gsi/client?v=20261112" async defer onload="initGoogleAuth()"></script>
 
   <script>
-    const APP_BUILD_VERSION = '1.13.0';
+    const APP_BUILD_VERSION = '1.13.1';
     const CONTROLS_AUTO_HIDE_MS = 3500;
     const INITIAL_STREAM_READY_TIMEOUT_MS = 7500;
     const POST_METADATA_READY_TIMEOUT_MS = 4500;
@@ -1613,7 +1613,7 @@
 
     function openDownloadsDB() {
       if (downloadsDbPromise) return downloadsDbPromise;
-      downloadsDbPromise = new Promise((resolve, reject) => {
+      const dbPromise = new Promise((resolve, reject) => {
         const req = indexedDB.open(DOWNLOADS_DB_NAME, DOWNLOADS_DB_VERSION);
         req.onupgradeneeded = (ev) => {
           const db = ev.target.result;
@@ -1621,8 +1621,20 @@
             db.createObjectStore(DOWNLOADS_STORE, { keyPath: 'id' });
           }
         };
-        req.onsuccess = () => resolve(req.result);
+        req.onblocked = () => reject(new Error('IndexedDB upgrade blocked'));
+        req.onsuccess = () => {
+          const db = req.result;
+          db.onversionchange = () => {
+            db.close();
+            downloadsDbPromise = null;
+          };
+          resolve(db);
+        };
         req.onerror = () => reject(req.error);
+      });
+      downloadsDbPromise = dbPromise.catch((err) => {
+        downloadsDbPromise = null;
+        throw err;
       });
       return downloadsDbPromise;
     }
@@ -1750,10 +1762,11 @@
       try {
         let data = getCachedVideoMetadata(currentProxy, videoId);
         if (!data) {
-          const res = await fetch(`${currentProxy}/api/v1/videos/${videoId}?_cb=${Date.now()}`);
-          if (res.ok) {
-            data = await res.json();
+          try {
+            data = await fetchJsonWithTimeout(`${currentProxy}/api/v1/videos/${videoId}?_cb=${Date.now()}`, {}, 15000);
             setCachedVideoMetadata(currentProxy, videoId, data);
+          } catch (e) {
+            data = null;
           }
         }
         if (!pendingDownloadMeta || pendingDownloadMeta.id !== videoId || !data) return;
@@ -1887,11 +1900,12 @@
             const currentProxy = formatProxyUrl(proxyUrl || document.getElementById('proxy-url-input')?.value || '');
             let data = getCachedVideoMetadata(currentProxy, item.id);
             if (!data) {
-              const res = await fetch(`${currentProxy}/api/v1/videos/${item.id}?_cb=${Date.now()}`, {
-                signal: item.abortController.signal
-              });
-              if (!res.ok) throw new Error(`HTTP ${res.status}`);
-              data = await res.json();
+              data = await fetchJsonWithTimeout(
+                `${currentProxy}/api/v1/videos/${item.id}?_cb=${Date.now()}`,
+                {},
+                15000,
+                item.abortController.signal
+              );
               setCachedVideoMetadata(currentProxy, item.id, data);
             }
 
@@ -2014,11 +2028,21 @@
     async function confirmRemoveAllCompletedDownloads() {
       closeClearDownloadsConfirm();
       const ids = Array.from(completedDownloadsMap.keys());
+      const removedIds = [];
       for (const id of ids) {
-        try { await deleteDownloadRecord(id); } catch (e) {}
+        try {
+          await deleteDownloadRecord(id);
+          removedIds.push(id);
+        } catch (e) {
+          logVerbose(`[Downloads] Failed to remove ${id}: ${e?.message || e}`, 'warn');
+        }
       }
-      completedDownloadsMap.clear();
-      showToast(`Removed ${ids.length} completed download${ids.length === 1 ? '' : 's'}.`);
+      removedIds.forEach((id) => completedDownloadsMap.delete(id));
+      showToast(
+        removedIds.length === ids.length
+          ? `Removed ${removedIds.length} completed download${removedIds.length === 1 ? '' : 's'}.`
+          : `Removed ${removedIds.length} of ${ids.length} downloads.`
+      );
       renderDownloadsView();
       refreshAllDownloadIndicators();
     }
@@ -2080,18 +2104,18 @@
           if (signature !== lastQueueRenderSignature) {
             lastQueueRenderSignature = signature;
             queueList.innerHTML = queuedItems.map((item) => `
-              <div class="download-item-card" data-dl-id="${item.id}">
-                <img class="download-item-thumb" src="${item.thumbnail}" decoding="async" />
+              <div class="download-item-card" data-dl-id="${escapeHtmlAttribute(item.id)}">
+                <img class="download-item-thumb" src="${escapeHtmlAttribute(item.thumbnail)}" decoding="async" />
                 <div class="download-item-body">
-                  <div class="download-item-title">${item.title}</div>
+                  <div class="download-item-title">${escapeHtmlText(item.title)}</div>
                   <div class="download-item-meta">
                     <span class="dl-mode-pill">${item.mode === 'video' ? 'Audio + Video' : 'Audio Only'}</span>
-                    <span class="dl-status-text">${item.statusText} · ${item.progress}%</span>
+                    <span class="dl-status-text">${escapeHtmlText(item.statusText)} · ${item.progress}%</span>
                   </div>
                   <div class="dl-progress-track"><div class="dl-progress-fill" style="width:${item.progress}%;"></div></div>
                 </div>
                 <div class="download-item-actions">
-                  <button type="button" class="icon-btn-circle" onclick="cancelQueuedDownload('${item.id}')" title="Cancel">
+                  <button type="button" class="icon-btn-circle" onclick="cancelQueuedDownload(${escapeHtmlAttribute(JSON.stringify(item.id))})" title="Cancel">
                     <svg viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12"/></svg>
                   </button>
                 </div>
@@ -2123,20 +2147,20 @@
 
       completedList.innerHTML = completed.map((item) => `
         <div class="download-item-card">
-          <img class="download-item-thumb" src="${item.thumbnail}" loading="lazy" onclick="openOfflineDownload('${item.id}')" style="cursor:pointer;" />
-          <div class="download-item-body" onclick="openOfflineDownload('${item.id}')" style="cursor:pointer;">
-            <div class="download-item-title">${item.title}</div>
+          <img class="download-item-thumb" src="${escapeHtmlAttribute(item.thumbnail)}" loading="lazy" onclick="openOfflineDownload(${escapeHtmlAttribute(JSON.stringify(item.id))})" style="cursor:pointer;" />
+          <div class="download-item-body" onclick="openOfflineDownload(${escapeHtmlAttribute(JSON.stringify(item.id))})" style="cursor:pointer;">
+            <div class="download-item-title">${escapeHtmlText(item.title)}</div>
             <div class="download-item-meta">
               <span class="dl-mode-pill">${item.mode === 'video' ? 'Audio + Video' : 'Audio Only'}</span>
-              <span>${item.channel}</span>
+              <span>${escapeHtmlText(item.channel)}</span>
               <span>${formatBytes(item.sizeBytes)}</span>
             </div>
           </div>
           <div class="download-item-actions">
-            <button type="button" class="icon-btn-circle" onclick="openOfflineDownload('${item.id}')" title="Play Offline">
+            <button type="button" class="icon-btn-circle" onclick="openOfflineDownload(${escapeHtmlAttribute(JSON.stringify(item.id))})" title="Play Offline">
               <svg viewBox="0 0 24 24"><polygon points="6 4 20 12 6 20 6 4" fill="currentColor" stroke="none"/></svg>
             </button>
-            <button type="button" class="icon-btn-circle" onclick="removeCompletedDownload('${item.id}')" title="Delete">
+            <button type="button" class="icon-btn-circle" onclick="removeCompletedDownload(${escapeHtmlAttribute(JSON.stringify(item.id))})" title="Delete">
               <svg viewBox="0 0 24 24"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/></svg>
             </button>
           </div>
@@ -2323,11 +2347,163 @@
       });
     }
     
+    function getStoredString(key, fallback = '') {
+      try {
+        const value = localStorage.getItem(key);
+        return value === null ? fallback : value;
+      } catch (e) {
+        return fallback;
+      }
+    }
+
+    function getStoredJson(key, fallback) {
+      try {
+        const raw = localStorage.getItem(key);
+        if (raw === null) return fallback;
+        return JSON.parse(raw);
+      } catch (e) {
+        return fallback;
+      }
+    }
+
+    function setStoredString(key, value) {
+      try {
+        localStorage.setItem(key, value);
+        return true;
+      } catch (e) {
+        return false;
+      }
+    }
+
+    function removeStoredString(key) {
+      try {
+        localStorage.removeItem(key);
+        return true;
+      } catch (e) {
+        return false;
+      }
+    }
+
+    function setStoredJson(key, value) {
+      try {
+        return setStoredString(key, JSON.stringify(value));
+      } catch (e) {
+        return false;
+      }
+    }
+
+    async function fetchWithTimeout(url, options = {}, timeoutMs = 10000, externalSignal = null) {
+      const controller = new AbortController();
+      let timedOut = false;
+      const timeoutId = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, timeoutMs);
+
+      const abortFromExternalSignal = () => controller.abort();
+      if (externalSignal) {
+        if (externalSignal.aborted) {
+          controller.abort();
+        } else {
+          externalSignal.addEventListener('abort', abortFromExternalSignal, { once: true });
+        }
+      }
+
+      try {
+        const response = await fetch(url, {
+          ...options,
+          signal: controller.signal
+        });
+        return response;
+      } catch (error) {
+        if (timedOut && error && error.name !== 'AbortError') {
+          error.timeout = true;
+        } else if (timedOut) {
+          error = new DOMException('Request timed out', 'TimeoutError');
+        }
+        throw error;
+      } finally {
+        clearTimeout(timeoutId);
+        if (externalSignal) {
+          externalSignal.removeEventListener('abort', abortFromExternalSignal);
+        }
+      }
+    }
+
+    async function fetchJsonWithTimeout(url, options = {}, timeoutMs = 10000, externalSignal = null) {
+      const controller = new AbortController();
+      let timedOut = false;
+      const timeoutId = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, timeoutMs);
+      const abortFromExternalSignal = () => controller.abort();
+      if (externalSignal) {
+        if (externalSignal.aborted) {
+          controller.abort();
+        } else {
+          externalSignal.addEventListener('abort', abortFromExternalSignal, { once: true });
+        }
+      }
+
+      try {
+        const response = await fetch(url, { ...options, signal: controller.signal });
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status}`);
+        }
+        return await response.json();
+      } catch (error) {
+        if (timedOut && error && error.name === 'AbortError') {
+          throw new DOMException('Request timed out', 'TimeoutError');
+        }
+        throw error;
+      } finally {
+        clearTimeout(timeoutId);
+        if (externalSignal) {
+          externalSignal.removeEventListener('abort', abortFromExternalSignal);
+        }
+      }
+    }
+
+    async function fetchTextWithTimeout(url, options = {}, timeoutMs = 10000, externalSignal = null) {
+      const controller = new AbortController();
+      let timedOut = false;
+      const timeoutId = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, timeoutMs);
+      const abortFromExternalSignal = () => controller.abort();
+      if (externalSignal) {
+        if (externalSignal.aborted) {
+          controller.abort();
+        } else {
+          externalSignal.addEventListener('abort', abortFromExternalSignal, { once: true });
+        }
+      }
+
+      try {
+        const response = await fetch(url, { ...options, signal: controller.signal });
+        const text = await response.text();
+        return { ok: response.ok, status: response.status, text };
+      } catch (error) {
+        if (timedOut && error && error.name === 'AbortError') {
+          throw new DOMException('Request timed out', 'TimeoutError');
+        }
+        throw error;
+      } finally {
+        clearTimeout(timeoutId);
+        if (externalSignal) {
+          externalSignal.removeEventListener('abort', abortFromExternalSignal);
+        }
+      }
+    }
+
     (function checkAppVersion() {
-      const storedVersion = localStorage.getItem('zentube_app_version');
+      const storedVersion = getStoredString('zentube_app_version');
       if (storedVersion !== APP_BUILD_VERSION) {
-        localStorage.setItem('zentube_app_version', APP_BUILD_VERSION);
-        console.log(`[ZenTube] Updated to build version ${APP_BUILD_VERSION}`);
+        if (setStoredString('zentube_app_version', APP_BUILD_VERSION)) {
+          console.log(`[ZenTube] Updated to build version ${APP_BUILD_VERSION}`);
+        }
       }
     })();
 
@@ -2372,13 +2548,21 @@
     }
 
     let tokenClient = null;
-    let accessToken = localStorage.getItem('zentube_token') || null;
-    let clientId = localStorage.getItem('zentube_client_id') || '';
+    let accessToken = getStoredString('zentube_token') || null;
+    let clientId = getStoredString('zentube_client_id');
     
-    let invApiToken = localStorage.getItem('zentube_inv_token') || '';
+    let invApiToken = getStoredString('zentube_inv_token');
     let invLoggedIn = Boolean(invApiToken);
-    let invidiousWatchedIds = new Set(JSON.parse(localStorage.getItem('zentube_inv_watched_ids') || '[]'));
-    let localWatchProgress = JSON.parse(localStorage.getItem('zentube_watch_progress') || '{}');
+    const storedWatchedIds = getStoredJson('zentube_inv_watched_ids', []);
+    let invidiousWatchedIds = new Set(
+      Array.isArray(storedWatchedIds)
+        ? storedWatchedIds.filter((id) => typeof id === 'string')
+        : []
+    );
+    const storedWatchProgress = getStoredJson('zentube_watch_progress', {});
+    let localWatchProgress = storedWatchProgress && typeof storedWatchProgress === 'object'
+      ? storedWatchProgress
+      : {};
     let lastProgressSaveTime = 0;
 
     function formatProxyUrl(inputUrl) {
@@ -2392,6 +2576,19 @@
       } catch (e) {
         return cleaned.replace(/^http:\/\//i, 'https://').replace(/\/+$/, '');
       }
+    }
+
+    function escapeHtmlText(value) {
+      return String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function escapeHtmlAttribute(value) {
+      return escapeHtmlText(value);
     }
 
     function isFirstPartyYouTubeUrl(url) {
@@ -2421,12 +2618,8 @@
     }
 
     function loadCachedProxies() {
-      try {
-        const cached = JSON.parse(localStorage.getItem(PROXY_CACHE_STORAGE_KEY) || 'null');
-        return Array.isArray(cached?.proxies) ? cached.proxies : [];
-      } catch (e) {
-        return [];
-      }
+      const cached = getStoredJson(PROXY_CACHE_STORAGE_KEY, null);
+      return Array.isArray(cached?.proxies) ? cached.proxies : [];
     }
 
     let rankedPublicProxies = loadCachedProxies();
@@ -2566,40 +2759,30 @@
     }
 
     async function probeProxyLatency(baseUrl, timeoutMs = 2500) {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
       const start = performance.now();
 
       try {
-        const res = await fetch(`${baseUrl}/api/v1/stats`, {
-          signal: controller.signal,
+        const res = await fetchWithTimeout(`${baseUrl}/api/v1/stats`, {
           mode: 'cors',
           cache: 'no-store'
-        });
+        }, timeoutMs);
         const elapsedMs = Math.round(performance.now() - start);
         if (res.ok) {
           return { url: baseUrl, latencyMs: elapsedMs };
         }
       } catch (e) {
-      } finally {
-        clearTimeout(timer);
       }
 
-      const fallbackController = new AbortController();
-      const fallbackTimer = setTimeout(() => fallbackController.abort(), timeoutMs);
       const fallbackStart = performance.now();
 
       try {
-        await fetch(`${baseUrl}/api/v1/stats`, {
-          signal: fallbackController.signal,
+        await fetchWithTimeout(`${baseUrl}/api/v1/stats`, {
           mode: 'no-cors',
           cache: 'no-store'
-        });
+        }, timeoutMs);
         return { url: baseUrl, latencyMs: Math.round(performance.now() - fallbackStart) };
       } catch (e) {
         return null;
-      } finally {
-        clearTimeout(fallbackTimer);
       }
     }
 
@@ -2607,18 +2790,14 @@
       let sawHtmlResponse = false;
 
       for (const endpoint of INVIDIOUS_INSTANCES_API_URLS) {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 5000);
         try {
-          const res = await fetch(endpoint, {
-            signal: controller.signal,
+          const result = await fetchTextWithTimeout(endpoint, {
             mode: 'cors',
             cache: 'no-store'
-          });
-          clearTimeout(timer);
-          if (!res.ok) continue;
+          }, 5000);
+          if (!result.ok) continue;
 
-          const text = await res.text();
+          const text = result.text;
           if (!text) continue;
           if (/^\s*</.test(text)) {
             sawHtmlResponse = true;
@@ -2636,7 +2815,6 @@
             return { candidates: relaxedList, reason: 'relaxed' };
           }
         } catch (e) {
-          clearTimeout(timer);
         }
       }
 
@@ -2669,10 +2847,10 @@
             ? healthy
             : candidates.slice(0, 4).map(c => ({ url: c.url, latencyMs: null }));
 
-          localStorage.setItem(PROXY_CACHE_STORAGE_KEY, JSON.stringify({
+          setStoredJson(PROXY_CACHE_STORAGE_KEY, {
             updatedAt: Date.now(),
             proxies: rankedPublicProxies
-          }));
+          });
         } else {
           const cachedList = loadCachedProxies();
           if (cachedList.length > 0) {
@@ -2706,12 +2884,12 @@
       }
     }
 
-    let proxyUrl = formatProxyUrl(localStorage.getItem('zentube_proxy_url') || '');
+    let proxyUrl = formatProxyUrl(getStoredString('zentube_proxy_url'));
     if (proxyUrl) {
-      localStorage.setItem('zentube_proxy_url', proxyUrl);
+      setStoredString('zentube_proxy_url', proxyUrl);
       ensureProxyPreconnect(proxyUrl);
     }
-    let debugMode = localStorage.getItem('zentube_debug_mode') === 'true';
+    let debugMode = getStoredString('zentube_debug_mode') === 'true';
     let currentVideoId = null;
     let playbackSessionId = 0;
     let videoFetchController = null;
@@ -2764,6 +2942,45 @@
     let lastDecoderRecoveryTime = 0;
     const DECODER_STALL_THRESHOLD_MS = 1400;
     const DECODER_RECOVERY_COOLDOWN_MS = 4000;
+
+    function clearPlaybackTimers() {
+      if (historySyncTimer) {
+        clearTimeout(historySyncTimer);
+        historySyncTimer = null;
+      }
+      if (stagingMetaGuardTimer) {
+        clearTimeout(stagingMetaGuardTimer);
+        stagingMetaGuardTimer = null;
+      }
+      if (controlsTimeout) {
+        clearTimeout(controlsTimeout);
+        controlsTimeout = null;
+      }
+      if (prewarmTimeout) {
+        clearTimeout(prewarmTimeout);
+        prewarmTimeout = null;
+      }
+      if (singleTapTimer) {
+        clearTimeout(singleTapTimer);
+        singleTapTimer = null;
+      }
+      if (seekFeedbackTimer) {
+        clearTimeout(seekFeedbackTimer);
+        seekFeedbackTimer = null;
+      }
+      if (viewResizeTimer) {
+        clearTimeout(viewResizeTimer);
+        viewResizeTimer = null;
+      }
+      if (autoUpgradeTimer) {
+        clearInterval(autoUpgradeTimer);
+        autoUpgradeTimer = null;
+      }
+      if (audioSyncInterval) {
+        clearInterval(audioSyncInterval);
+        audioSyncInterval = null;
+      }
+    }
 
     function getEffectiveDuration(audioEl) {
       if (videoDurationSeconds > 0 && isFinite(videoDurationSeconds)) {
@@ -3358,10 +3575,10 @@
 
       if (isCompleted) {
         invidiousWatchedIds.add(videoId);
-        localStorage.setItem('zentube_inv_watched_ids', JSON.stringify(Array.from(invidiousWatchedIds)));
+        setStoredJson('zentube_inv_watched_ids', Array.from(invidiousWatchedIds));
       }
 
-      localStorage.setItem('zentube_watch_progress', JSON.stringify(localWatchProgress));
+      setStoredJson('zentube_watch_progress', localWatchProgress);
       refreshVideoCardIndicators(videoId);
     }
 
@@ -3452,19 +3669,19 @@
       }
 
       try {
-        const res = await fetch(`${proxyUrl}/api/v1/auth/history?max_results=200&_cb=${Date.now()}`, {
+        const result = await fetchTextWithTimeout(`${proxyUrl}/api/v1/auth/history?max_results=200&_cb=${Date.now()}`, {
           headers: getInvidiousAuthHeaders()
-        });
+        }, 10000);
 
-        if (res.status === 401 || res.status === 403) {
-          logVerbose(`[InvidiousHistory] Token unauthorized or expired (HTTP ${res.status}).`, 'warn');
-          if (showFeedback) showToast('Invidious token unauthorized (HTTP ' + res.status + '). Regenerate token.');
+        if (result.status === 401 || result.status === 403) {
+          logVerbose(`[InvidiousHistory] Token unauthorized or expired (HTTP ${result.status}).`, 'warn');
+          if (showFeedback) showToast('Invidious token unauthorized (HTTP ' + result.status + '). Regenerate token.');
           return false;
         }
 
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        if (!result.ok) throw new Error(`HTTP ${result.status}`);
 
-        const payload = await res.json();
+        const payload = JSON.parse(result.text);
         const historyItems = Array.isArray(payload)
           ? payload
           : (Array.isArray(payload?.videos) ? payload.videos : (Array.isArray(payload?.history) ? payload.history : []));
@@ -3478,7 +3695,7 @@
           }
         });
 
-        localStorage.setItem('zentube_inv_watched_ids', JSON.stringify(Array.from(invidiousWatchedIds)));
+        setStoredJson('zentube_inv_watched_ids', Array.from(invidiousWatchedIds));
         updateInvidiousAuthUI(true);
         refreshAllVisibleCardIndicators();
         logVerbose(`[InvidiousHistory] Synced ${addedCount} history entries (${invidiousWatchedIds.size} total watched IDs).`);
@@ -3494,16 +3711,16 @@
     async function recordVideoWatchedOnServer(videoId) {
       if (!videoId) return;
       invidiousWatchedIds.add(videoId);
-      localStorage.setItem('zentube_inv_watched_ids', JSON.stringify(Array.from(invidiousWatchedIds)));
+      setStoredJson('zentube_inv_watched_ids', Array.from(invidiousWatchedIds));
       refreshVideoCardIndicators(videoId);
       updateInvidiousAuthUI(invLoggedIn);
 
       if (!proxyUrl || !invApiToken || isFirstPartyYouTubeUrl(proxyUrl)) return;
       try {
-        const res = await fetch(`${proxyUrl}/api/v1/auth/history/${videoId}`, {
+        const res = await fetchWithTimeout(`${proxyUrl}/api/v1/auth/history/${videoId}`, {
           method: 'POST',
           headers: getInvidiousAuthHeaders()
-        });
+        }, 10000);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         logVerbose(`[InvidiousHistory] Recorded ${videoId} to server watch history.`);
       } catch (e) {
@@ -3548,7 +3765,7 @@
 
       invApiToken = normalizedToken;
       invLoggedIn = true;
-      localStorage.setItem('zentube_inv_token', invApiToken);
+      setStoredString('zentube_inv_token', invApiToken);
       updateInvidiousAuthUI(true);
 
       showToast('Connecting & syncing history...');
@@ -3561,10 +3778,10 @@
     function logoutInvidious() {
       invApiToken = '';
       invLoggedIn = false;
-      localStorage.removeItem('zentube_inv_token');
-      localStorage.removeItem('zentube_inv_logged_in');
-      localStorage.removeItem('zentube_inv_user');
-      localStorage.removeItem('zentube_inv_account');
+      removeStoredString('zentube_inv_token');
+      removeStoredString('zentube_inv_logged_in');
+      removeStoredString('zentube_inv_user');
+      removeStoredString('zentube_inv_account');
       updateInvidiousAuthUI(false);
       showToast('Disconnected Invidious token.');
       logVerbose('[InvidiousAuth] Disconnected Invidious API token.');
@@ -4048,16 +4265,16 @@
       if (!accessToken || !playlistId) return { videos: [], nextPageToken: '' };
       let url = `https://www.googleapis.com/youtube/v3/playlistItems?playlistId=${playlistId}&part=snippet&maxResults=25`;
       if (pageToken) url += `&pageToken=${encodeURIComponent(pageToken)}`;
-      const res = await fetch(url, { headers: { Authorization: `Bearer ${accessToken}` } });
-      if (res.status === 401) {
+      const result = await fetchTextWithTimeout(url, { headers: { Authorization: `Bearer ${accessToken}` } }, 10000);
+      if (result.status === 401) {
         accessToken = null;
-        localStorage.removeItem('zentube_token');
+        removeStoredString('zentube_token');
         updateAuthUI(false);
         channelNextPageToken = '';
         throw new Error('Google session expired (401)');
       }
-      if (!res.ok) throw new Error(`Playlist API returned HTTP ${res.status}`);
-      const data = await res.json();
+      if (!result.ok) throw new Error(`Playlist API returned HTTP ${result.status}`);
+      const data = JSON.parse(result.text);
       return {
         videos: parsePlaylistItems(data.items),
         nextPageToken: data.nextPageToken || ''
@@ -4116,7 +4333,7 @@
 
     function saveDebugMode(isChecked) {
       debugMode = isChecked;
-      localStorage.setItem('zentube_debug_mode', debugMode);
+      setStoredString('zentube_debug_mode', String(debugMode));
       applyDebugModeUI();
       showToast(debugMode ? 'Debug Mode Enabled' : 'Debug Mode Disabled');
     }
@@ -4882,14 +5099,7 @@
         try { videoFetchController.abort(); } catch (e) {}
         videoFetchController = null;
       }
-      if (historySyncTimer) {
-        clearTimeout(historySyncTimer);
-        historySyncTimer = null;
-      }
-      if (stagingMetaGuardTimer) {
-        clearTimeout(stagingMetaGuardTimer);
-        stagingMetaGuardTimer = null;
-      }
+      clearPlaybackTimers();
 
       isOfflinePlaybackActive = false;
       wasPlayingBeforeBackground = false;
@@ -4923,20 +5133,12 @@
       }
       ensureStreamResourceObserver();
 
-      if (singleTapTimer) { clearTimeout(singleTapTimer); singleTapTimer = null; }
-      if (seekFeedbackTimer) { clearTimeout(seekFeedbackTimer); seekFeedbackTimer = null; }
-      if (viewResizeTimer) { clearTimeout(viewResizeTimer); viewResizeTimer = null; }
-
       const endedOverlay = document.getElementById('video-ended-overlay');
       if (endedOverlay) endedOverlay.style.display = 'none';
 
       showCustomControls(false);
       showPlayerLoader('Loading video stream...');
 
-      if (autoUpgradeTimer) { clearInterval(autoUpgradeTimer); autoUpgradeTimer = null; }
-      if (prewarmTimeout) { clearTimeout(prewarmTimeout); prewarmTimeout = null; }
-      if (audioSyncInterval) { clearInterval(audioSyncInterval); audioSyncInterval = null; }
-      
       const modal = document.getElementById('player-modal');
       modal.classList.remove('docked', 'compositor-fullscreen');
       modal.classList.add('active');
@@ -4991,10 +5193,8 @@
         } else {
           const fetchUrl = `${proxyUrl}/api/v1/videos/${videoId}?_cb=${Date.now()}`;
           logVerbose(`[Net:Meta] Fetching ${fetchUrl}`);
-          const res = await fetch(fetchUrl, { signal: fetchController.signal });
+          data = await fetchJsonWithTimeout(fetchUrl, {}, 15000, fetchController.signal);
           if (!isPlaybackSessionActive(sessionId, videoId)) return;
-          if (!res.ok) throw new Error(`HTTP ${res.status} from proxy instance`);
-          data = await res.json();
           if (!isPlaybackSessionActive(sessionId, videoId)) return;
           setCachedVideoMetadata(proxyUrl, videoId, data);
           logVerbose(`[Net:Meta] Metadata received in ${Math.round(performance.now() - tMetaStart)}ms (length=${data.lengthSeconds || '?'}s, adaptive=${Array.isArray(data.adaptiveFormats) ? data.adaptiveFormats.length : 0})`);
@@ -5433,17 +5633,7 @@
         try { videoFetchController.abort(); } catch (e) {}
         videoFetchController = null;
       }
-      if (historySyncTimer) {
-        clearTimeout(historySyncTimer);
-        historySyncTimer = null;
-      }
-      if (stagingMetaGuardTimer) {
-        clearTimeout(stagingMetaGuardTimer);
-        stagingMetaGuardTimer = null;
-      }
-      if (singleTapTimer) { clearTimeout(singleTapTimer); singleTapTimer = null; }
-      if (seekFeedbackTimer) { clearTimeout(seekFeedbackTimer); seekFeedbackTimer = null; }
-      if (viewResizeTimer) { clearTimeout(viewResizeTimer); viewResizeTimer = null; }
+      clearPlaybackTimers();
 
       const audioEl = document.getElementById('master-audio-element');
       if (currentVideoId && audioEl && audioEl.currentTime > 0) {
@@ -5476,9 +5666,6 @@
       const endedOverlay = document.getElementById('video-ended-overlay');
       if (endedOverlay) endedOverlay.style.display = 'none';
 
-      if (autoUpgradeTimer) { clearInterval(autoUpgradeTimer); autoUpgradeTimer = null; }
-      if (prewarmTimeout) { clearTimeout(prewarmTimeout); prewarmTimeout = null; }
-      if (audioSyncInterval) { clearInterval(audioSyncInterval); audioSyncInterval = null; }
       releaseScreenWakeLock();
 
       teardownMediaElements();
@@ -5488,7 +5675,13 @@
       videoDurationSeconds = 0;
       playbackInitStartPerf = 0;
       lastDebugLogPerf = 0;
-      if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'none';
+      if ('mediaSession' in navigator) {
+        navigator.mediaSession.playbackState = 'none';
+        ['play', 'pause', 'seekbackward', 'seekforward', 'seekto'].forEach((action) => {
+          try { navigator.mediaSession.setActionHandler(action, null); } catch (e) {}
+        });
+        navigator.mediaSession.metadata = null;
+      }
     }
 
     function updateMediaSessionMetadata(title, channel, artworkUrl = '') {
@@ -5542,7 +5735,7 @@
 
       if (!formatted) {
         proxyUrl = '';
-        localStorage.removeItem('zentube_proxy_url');
+        removeStoredString('zentube_proxy_url');
         populateProxySelector('');
         updateYouTubeAdsWarning('');
         if (showFeedback) showToast('Proxy URL cleared.');
@@ -5551,7 +5744,7 @@
 
       proxyUrl = formatted;
       if (inputEl) inputEl.value = proxyUrl;
-      localStorage.setItem('zentube_proxy_url', proxyUrl);
+      setStoredString('zentube_proxy_url', proxyUrl);
       ensureProxyPreconnect(proxyUrl);
       populateProxySelector(proxyUrl);
       updateYouTubeAdsWarning(proxyUrl);
@@ -5567,7 +5760,7 @@
     function saveClientId() {
       const val = document.getElementById('client-id-input').value.trim();
       clientId = val;
-      localStorage.setItem('zentube_client_id', clientId);
+      setStoredString('zentube_client_id', clientId);
       initGoogleAuth();
       showToast('Google OAuth Client ID saved!');
     }
@@ -5580,7 +5773,7 @@
         callback: (resp) => {
           if (resp.access_token) {
             accessToken = resp.access_token;
-            localStorage.setItem('zentube_token', accessToken);
+            setStoredString('zentube_token', accessToken);
             updateAuthUI(true);
             fetchSubscribedChannelsFeed();
             showToast('Signed in with Google!');
@@ -5592,7 +5785,7 @@
     function handleAuthClick() {
       if (accessToken) {
         accessToken = null;
-        localStorage.removeItem('zentube_token');
+        removeStoredString('zentube_token');
         updateAuthUI(false);
         showToast('Signed out.');
       } else {
@@ -5623,9 +5816,10 @@
         let pageToken = '';
         do {
           const url = `https://www.googleapis.com/youtube/v3/subscriptions?part=snippet&mine=true&maxResults=50${pageToken ? `&pageToken=${pageToken}` : ''}`;
-          const res = await fetch(url, { headers: { Authorization: `Bearer ${accessToken}` } });
-          if (res.status === 401) { accessToken = null; localStorage.removeItem('zentube_token'); updateAuthUI(false); return; }
-          const data = await res.json();
+          const result = await fetchTextWithTimeout(url, { headers: { Authorization: `Bearer ${accessToken}` } }, 10000);
+          if (result.status === 401) { accessToken = null; removeStoredString('zentube_token'); updateAuthUI(false); return; }
+          if (!result.ok) throw new Error(`HTTP ${result.status}`);
+          const data = JSON.parse(result.text);
           if (data.items) allSubs = allSubs.concat(data.items);
           pageToken = data.nextPageToken || '';
         } while (pageToken && allSubs.length < 200);
@@ -5636,9 +5830,9 @@
           const channelId = sub.snippet.resourceId.channelId;
           const uploadsId = 'UU' + channelId.substring(2);
           try {
-            const pRes = await fetch(`https://www.googleapis.com/youtube/v3/playlistItems?playlistId=${uploadsId}&part=snippet&maxResults=8`, { headers: { Authorization: `Bearer ${accessToken}` } });
-            if (!pRes.ok) return [];
-            const pData = await pRes.json();
+            const pResult = await fetchTextWithTimeout(`https://www.googleapis.com/youtube/v3/playlistItems?playlistId=${uploadsId}&part=snippet&maxResults=8`, { headers: { Authorization: `Bearer ${accessToken}` } }, 10000);
+            if (!pResult.ok) return [];
+            const pData = JSON.parse(pResult.text);
             return (pData.items || []).map(item => {
               const thumb = item.snippet.thumbnails || {};
               const bestThumb = thumb.maxres?.url || thumb.standard?.url || thumb.high?.url || thumb.medium?.url || thumb.default?.url || `https://i.ytimg.com/vi/${item.snippet.resourceId.videoId}/hqdefault.jpg`;
@@ -5678,13 +5872,13 @@
         return;
       }
       container.innerHTML = subs.map(sub => {
-        const title = sub.snippet.title.replace(/'/g, "\\'");
-        const channelId = sub.snippet.resourceId.channelId;
+        const title = sub.snippet.title || '';
+        const channelId = sub.snippet.resourceId.channelId || '';
         const avatar = sub.snippet.thumbnails.default?.url || '';
         return `
-          <div class="channel-item" onclick="openChannelDetail('${channelId}', '${title}', '${avatar}')">
-            <img src="${avatar}" style="width: 40px; height: 40px; border-radius: 50%;" />
-            <div style="font-weight: 600; font-size: 14px;">${sub.snippet.title}</div>
+          <div class="channel-item" onclick="openChannelDetail(${escapeHtmlAttribute(JSON.stringify(channelId))}, ${escapeHtmlAttribute(JSON.stringify(title))}, ${escapeHtmlAttribute(JSON.stringify(avatar))})">
+            <img src="${escapeHtmlAttribute(avatar)}" style="width: 40px; height: 40px; border-radius: 50%;" />
+            <div style="font-weight: 600; font-size: 14px;">${escapeHtmlText(sub.snippet.title)}</div>
           </div>
         `;
       }).join('');
@@ -5746,8 +5940,7 @@
       ensureProxyPreconnect(proxyUrl);
       if (proxyUrl && !isFirstPartyYouTubeUrl(proxyUrl)) {
         try {
-          const res = await fetch(`${proxyUrl}/api/v1/search?q=${encodeURIComponent(q)}`);
-          const data = await res.json();
+          const data = await fetchJsonWithTimeout(`${proxyUrl}/api/v1/search?q=${encodeURIComponent(q)}`, {}, 10000);
           const vids = data.filter(i => i.type === 'video').map(v => ({
             id: v.videoId,
             title: v.title,
@@ -5759,17 +5952,17 @@
         } catch (e) {}
       }
       if (accessToken) {
-        const res = await fetch(`https://www.googleapis.com/youtube/v3/search?part=snippet&q=${encodeURIComponent(q)}&type=video&maxResults=15`, { headers: { Authorization: `Bearer ${accessToken}` } });
-        const data = await res.json();
+        const data = await fetchJsonWithTimeout(`https://www.googleapis.com/youtube/v3/search?part=snippet&q=${encodeURIComponent(q)}&type=video&maxResults=15`, { headers: { Authorization: `Bearer ${accessToken}` } }, 10000);
         const vids = (data.items || []).map(i => ({ id: i.id.videoId, title: i.snippet.title, channel: i.snippet.channelTitle, thumbnail: i.snippet.thumbnails.high?.url || i.snippet.thumbnails.medium?.url }));
         renderFeedInitial(vids, 'search-grid');
       }
     }
 
     function buildVideoCardHtml(v) {
-      const safeTitle = (v.title || '').replace(/'/g, "\\'").replace(/"/g, '&quot;');
-      const safeChannel = (v.channel || '').replace(/'/g, "\\'").replace(/"/g, '&quot;');
-      const safeThumb = (v.thumbnail || `https://i.ytimg.com/vi/${v.id}/hqdefault.jpg`).replace(/'/g, "\\'");
+      const videoId = String(v.id || '');
+      const title = v.title || '';
+      const channel = v.channel || '';
+      const thumb = v.thumbnail || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
       const state = getVideoWatchState(v.id);
       const savedMeta = completedDownloadsMap.get(v.id);
       const isQueued = Boolean(
@@ -5788,19 +5981,19 @@
         : '';
 
       return `
-        <div class="video-card ${watchedClass}" data-video-id="${v.id}" onclick="openPlayer('${v.id}', '${safeTitle}', '${safeChannel}', '${safeThumb}')">
+        <div class="video-card ${watchedClass}" data-video-id="${escapeHtmlAttribute(videoId)}" onclick="openPlayer(${escapeHtmlAttribute(JSON.stringify(videoId))}, ${escapeHtmlAttribute(JSON.stringify(title))}, ${escapeHtmlAttribute(JSON.stringify(channel))}, ${escapeHtmlAttribute(JSON.stringify(thumb))})">
           <div class="thumbnail-wrapper">
-            <img class="thumbnail-img" src="${v.thumbnail}" loading="lazy" />
+            <img class="thumbnail-img" src="${escapeHtmlAttribute(thumb)}" loading="lazy" />
             ${watchedBadgeHtml}
             <div class="card-dl-status-badge ${dlBadgeClass}">${dlBadgeText}</div>
             ${progressBarHtml}
           </div>
           <div class="video-info">
             <div class="video-info-text">
-              <div class="video-title">${v.title}</div>
-              <div class="video-meta">${v.channel}</div>
+              <div class="video-title">${escapeHtmlText(title)}</div>
+              <div class="video-meta">${escapeHtmlText(channel)}</div>
             </div>
-            <button type="button" class="card-download-btn ${dlBtnClass}" onclick="event.stopPropagation(); openDownloadSheet('${v.id}', '${safeTitle}', '${safeChannel}', '${safeThumb}');" title="Download Offline">
+            <button type="button" class="card-download-btn ${dlBtnClass}" onclick="event.stopPropagation(); openDownloadSheet(${escapeHtmlAttribute(JSON.stringify(videoId))}, ${escapeHtmlAttribute(JSON.stringify(title))}, ${escapeHtmlAttribute(JSON.stringify(channel))}, ${escapeHtmlAttribute(JSON.stringify(thumb))});" title="Download Offline">
               <svg viewBox="0 0 24 24"><path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M5 21h14"/></svg>
             </button>
           </div>

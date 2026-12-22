@@ -17,7 +17,7 @@
 ## ⚙️ How It Works
 
 ZenTube decouples audio and video streams using direct adaptive format streams fetched dynamically from your configured Invidious API instance:
-1. **Audio Engine (`<audio>` element):** Serves as the master clock anchored to the Web Audio API graph, ensuring uninterrupted background playback and persistent lock-screen audio control.
+1. **Audio Engine (`<audio>` element):** Serves as the direct-output master clock, ensuring uninterrupted background playback and persistent lock-screen audio control.
 2. **Video Engine (Dual `<video>` elements):** Employs an active/staged ping-pong swapping buffer to handle seamless, zero-flash quality handoffs (e.g., upgrading from 360p to 720p mid-stream without buffering stalls).
 
 ---
