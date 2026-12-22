@@ -1570,7 +1570,7 @@
   <script src="https://accounts.google.com/gsi/client?v=20261112" async defer onload="initGoogleAuth()"></script>
 
   <script>
-    const APP_BUILD_VERSION = '1.13.1';
+    const APP_BUILD_VERSION = '1.13.2';
     const CONTROLS_AUTO_HIDE_MS = 3500;
     const INITIAL_STREAM_READY_TIMEOUT_MS = 7500;
     const POST_METADATA_READY_TIMEOUT_MS = 4500;
@@ -1580,6 +1580,10 @@
     const ABR_MIN_BUFFER_AHEAD_SEC = 20.0;
     const ABR_RETRY_COOLDOWN_MS = 30000;
     const ABR_MAX_ATTEMPTS_PER_TARGET = 2;
+    const DECODER_QUALITY_SAMPLE_MS = 5000;
+    const DECODER_DROPPED_FRAME_RATIO = 0.08;
+    const DECODER_DROPPED_FRAME_WINDOWS = 2;
+    const ABR_DOWNGRADE_COOLDOWN_MS = 120000;
     const EARLY_STALL_NUDGE_GRACE_MS = 6000;
     const HISTORY_SYNC_DEFER_MS = 12000;
     const VIDEO_METADATA_CACHE_TTL_MS = 180000;
@@ -2901,6 +2905,9 @@
     let pendingAbrSwapTarget = null;
     let abrFailedAttempts = new Map();
     let abrBlockedUntil = new Map();
+    let abrUpgradeNotBefore = 0;
+    let decoderFrameSample = null;
+    let decoderDropStreak = 0;
     let historySyncTimer = null;
     let stagingMetaGuardTimer = null;
     let fullscreenRequestToken = 0;
@@ -4797,7 +4804,7 @@
           if (pendingAbrSwapTarget !== null) {
             const deferredTarget = pendingAbrSwapTarget;
             pendingAbrSwapTarget = null;
-            autoUpgradeQuality(deferredTarget);
+            changeVideoQuality(deferredTarget);
           }
         }
       };
@@ -4875,6 +4882,16 @@
 
       if (activeVideo.readyState < 2) return;
 
+      if (!isOfflinePlaybackActive && monitorVideoDecoderHealth(activeVideo, now) && currentQualityIndex > 0) {
+        const fallbackIndex = currentQualityIndex - 1;
+        logVerbose(
+          `[DecoderWatchdog] Sustained frame drops at ${getFormatHeight(availableVideoFormats[currentQualityIndex])}p; stepping down to ${getFormatHeight(availableVideoFormats[fallbackIndex])}p.`,
+          'warn'
+        );
+        changeVideoQuality(fallbackIndex);
+        return;
+      }
+
       if (Math.abs(activeVideo.currentTime - lastObservedVideoTime) > 0.02) {
         lastObservedVideoTime = activeVideo.currentTime;
         lastVideoAdvanceTimestamp = now;
@@ -4921,6 +4938,55 @@
           activeVideo.playbackRate = targetRate;
         }
       }
+    }
+
+    function monitorVideoDecoderHealth(videoEl, now) {
+      let quality = null;
+      try {
+        if (typeof videoEl.getVideoPlaybackQuality === 'function') {
+          quality = videoEl.getVideoPlaybackQuality();
+        }
+      } catch (e) {}
+
+      const droppedFrames = Number(quality?.droppedVideoFrames ?? videoEl.webkitDroppedFrameCount);
+      const totalFrames = Number(quality?.totalVideoFrames ?? videoEl.webkitDecodedFrameCount);
+      if (!Number.isFinite(droppedFrames) || !Number.isFinite(totalFrames)) {
+        decoderFrameSample = null;
+        decoderDropStreak = 0;
+        return false;
+      }
+
+      const sample = decoderFrameSample;
+      if (!sample || sample.videoEl !== videoEl || droppedFrames < sample.droppedFrames || totalFrames < sample.totalFrames) {
+        decoderFrameSample = { videoEl, droppedFrames, totalFrames, sampledAt: now };
+        decoderDropStreak = 0;
+        return false;
+      }
+      const sampleDuration = now - sample.sampledAt;
+      if (sampleDuration < DECODER_QUALITY_SAMPLE_MS) return false;
+      if (sampleDuration > DECODER_QUALITY_SAMPLE_MS * 2) {
+        decoderFrameSample = { videoEl, droppedFrames, totalFrames, sampledAt: now };
+        decoderDropStreak = 0;
+        return false;
+      }
+
+      const droppedDelta = droppedFrames - sample.droppedFrames;
+      const totalDelta = totalFrames - sample.totalFrames;
+      decoderFrameSample = { videoEl, droppedFrames, totalFrames, sampledAt: now };
+      if (totalDelta < 30) {
+        decoderDropStreak = 0;
+        return false;
+      }
+
+      if (droppedDelta / totalDelta >= DECODER_DROPPED_FRAME_RATIO) {
+        decoderDropStreak++;
+      } else {
+        decoderDropStreak = 0;
+      }
+
+      if (decoderDropStreak < DECODER_DROPPED_FRAME_WINDOWS) return false;
+      decoderDropStreak = 0;
+      return true;
     }
 
     function startAudioSyncLoop(sessionId = playbackSessionId) {
@@ -5136,6 +5202,9 @@
       pendingAbrSwapTarget = null;
       abrFailedAttempts.clear();
       abrBlockedUntil.clear();
+      abrUpgradeNotBefore = 0;
+      decoderFrameSample = null;
+      decoderDropStreak = 0;
       isUserPaused = false;
       hasCompletedCurrentVideo = false;
       lastHardSnapTime = 0;
@@ -5494,6 +5563,7 @@
 
       const nextIndex = getNextAbrUpgradeIndex();
       if (nextIndex === -1) return;
+      if (Date.now() < abrUpgradeNotBefore) return;
 
       const targetFormat = availableVideoFormats[nextIndex];
       const videoUrl = buildProxiedStreamUrl(targetFormat.url);
@@ -5531,24 +5601,26 @@
         const audioEl = document.getElementById('master-audio-element');
         const activeVideo = document.getElementById(`pingpong-video-${activePlayerId}`);
         if (!currentVideoId || isOfflinePlaybackActive || isHandoffInProgress || document.hidden || isFsTransitionActive || !audioEl || audioEl.paused || isUserPaused) return;
+        if (Date.now() < abrUpgradeNotBefore) return;
         if (!hasAdequateBufferAhead(audioEl, ABR_MIN_BUFFER_AHEAD_SEC) || !hasAdequateBufferAhead(activeVideo, ABR_MIN_BUFFER_AHEAD_SEC)) {
           return;
         }
         const nextIndex = getNextAbrUpgradeIndex();
         if (nextIndex !== -1) {
-          autoUpgradeQuality(nextIndex);
+          changeVideoQuality(nextIndex);
         }
       }, 15000);
     }
 
-    async function autoUpgradeQuality(targetIndex) {
+    async function changeVideoQuality(targetIndex) {
       if (isOfflinePlaybackActive || isHandoffInProgress || !currentVideoId || document.hidden) return;
+      if (targetIndex > currentQualityIndex && Date.now() < abrUpgradeNotBefore) return;
       if (isFsTransitionActive) {
         pendingAbrSwapTarget = targetIndex;
         return;
       }
       const targetFormat = availableVideoFormats[targetIndex];
-      if (!targetFormat || !isAbrTargetEligible(targetIndex)) return;
+      if (!targetFormat || (targetIndex > currentQualityIndex && !isAbrTargetEligible(targetIndex))) return;
 
       const audioEl = document.getElementById('master-audio-element');
       const activeVideo = document.getElementById(`pingpong-video-${activePlayerId}`);
@@ -5567,7 +5639,7 @@
       const inactiveId = activeId === '1' ? '2' : '1';
       const stagingVideo = document.getElementById(`pingpong-video-${inactiveId}`);
 
-      logVerbose(`[ABR] Seamlessly staging ${targetHeight}p video (Master Audio Clock locked)...`);
+      logVerbose(`[Quality] Seamlessly staging ${targetHeight}p video (Master Audio Clock locked)...`);
 
       try {
         stagingVideo.pause();
@@ -5582,7 +5654,7 @@
           return;
         }
         if (stagingVideo.readyState < 2) {
-          logVerbose(`[ABR] Staging ${targetHeight}p not ready in time (${readyReason}); keeping ${getFormatHeight(availableVideoFormats[currentQualityIndex])}p.`, 'warn');
+          logVerbose(`[Quality] Staging ${targetHeight}p not ready in time (${readyReason}); keeping ${getFormatHeight(availableVideoFormats[currentQualityIndex])}p.`, 'warn');
           cleanupStagingElement(stagingVideo);
           recordAbrFailure(targetIndex);
           return;
@@ -5608,7 +5680,7 @@
           return;
         }
         if (!targetFrameReady) {
-          logVerbose(`[ABR] Staging ${targetHeight}p did not present a frame at ${formatTime(currentAudioTime)}; keeping ${getFormatHeight(availableVideoFormats[currentQualityIndex])}p.`, 'warn');
+          logVerbose(`[Quality] Staging ${targetHeight}p did not present a frame at ${formatTime(currentAudioTime)}; keeping ${getFormatHeight(availableVideoFormats[currentQualityIndex])}p.`, 'warn');
           cleanupStagingElement(stagingVideo);
           recordAbrFailure(targetIndex);
           return;
@@ -5619,15 +5691,21 @@
         activeVideo.classList.remove('active-player');
         activeVideo.classList.add('staged-player');
         activePlayerId = inactiveId;
+        const previousQualityIndex = currentQualityIndex;
         currentQualityIndex = targetIndex;
+        if (targetIndex < previousQualityIndex) {
+          abrUpgradeNotBefore = Date.now() + ABR_DOWNGRADE_COOLDOWN_MS;
+        }
         lastObservedVideoTime = stagingVideo.currentTime;
         lastVideoAdvanceTimestamp = Date.now();
         lastHardSnapTime = Date.now();
+        decoderFrameSample = null;
+        decoderDropStreak = 0;
 
         cleanupStagingElement(activeVideo);
-        logVerbose(`[ABR] Seamless swap complete -> ${targetHeight}p (Master Audio Clock continuous).`);
+        logVerbose(`[Quality] Seamless swap complete -> ${targetHeight}p (Master Audio Clock continuous).`);
       } catch (e) {
-        logVerbose(`[ABR] Swap fallback: ${e.message}`, 'warn');
+        logVerbose(`[Quality] Swap fallback: ${e.message}`, 'warn');
         cleanupStagingElement(stagingVideo);
         recordAbrFailure(targetIndex);
       } finally {
