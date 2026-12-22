@@ -1,45 +1,41 @@
 {
-    servers {
-        enable_full_duplex
-    }
+	servers {
+		enable_full_duplex
+	}
 }
 
-proxy.villier.org {
-    log {
-        output file /var/log/caddy/proxy-access.log {
-            roll_size 10MB
-            roll_keep 3
-        }
-        format json {
-            duration_format ms
-        }
-    }
+{$INVIDIOUS_DOMAIN} {
+	log {
+		output file /var/log/caddy/proxy-access.log {
+			roll_size 10MB
+			roll_keep 3
+		}
+		format filter {
+			wrap json
+			fields {
+				request>uri delete
+			}
+		}
+	}
 
-    @options method OPTIONS
-    handle @options {
-        header Access-Control-Allow-Origin "{header.Origin}"
-        header Access-Control-Allow-Credentials "true"
-        header Access-Control-Allow-Methods "GET, POST, PUT, DELETE, OPTIONS"
-        header Access-Control-Allow-Headers "Content-Type, Authorization, X-Requested-Wi>
-        header Vary "Origin"
-        respond 204
-    }
+	header {
+		Access-Control-Allow-Origin {$ZENTUBE_ORIGIN}
+		Access-Control-Allow-Methods "GET, POST, OPTIONS"
+		Access-Control-Allow-Headers "Authorization, Content-Type, Range"
+		Access-Control-Max-Age "600"
+	}
 
-    header {
-        Access-Control-Allow-Origin "{header.Origin}"
-        Access-Control-Allow-Credentials "true"
-        Access-Control-Allow-Methods "GET, POST, PUT, DELETE, OPTIONS"
-        Access-Control-Allow-Headers "Content-Type, Authorization, X-Requested-With, Ran>
-        Vary "Origin"
-    }
+	@options method OPTIONS
+	respond @options 204
 
-    reverse_proxy invidious:3000 {
-        flush_interval -1
-        header_up Host {host}
-        header_up X-Real-IP {remote_host}
-        header_up X-Forwarded-For {remote_host}
-        header_up X-Forwarded-Proto {scheme}
-        header_down -Access-Control-Allow-Origin
-        header_down -Access-Control-Allow-Credentials
-    }
+	reverse_proxy invidious:3000 {
+		flush_interval -1
+		header_up Host {host}
+		header_up X-Real-IP {remote_host}
+		header_down -Access-Control-Allow-Origin
+		header_down -Access-Control-Allow-Credentials
+		header_down -Access-Control-Allow-Methods
+		header_down -Access-Control-Allow-Headers
+		header_down -Access-Control-Max-Age
+	}
 }

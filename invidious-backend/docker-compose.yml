@@ -1,11 +1,11 @@
 services:
   db:
-    image: postgres:15-alpine
+    image: postgres:15.17-alpine
     container_name: invidious_db
     environment:
       POSTGRES_DB: invidious
       POSTGRES_USER: invidious
-      POSTGRES_PASSWORD: invidious_password
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in invidious-backend/.env}
     volumes:
       - db_data:/var/lib/postgresql/data
     restart: unless-stopped
@@ -26,10 +26,10 @@ services:
           memory: 256M
 
   invidious-companion:
-    image: quay.io/invidious/invidious-companion:latest
+    image: quay.io/invidious/invidious-companion:2026.11.27-2476628
     container_name: invidious-companion
     environment:
-      - SERVER_SECRET_KEY=Abc123XYZ789qwe0
+      SERVER_SECRET_KEY: ${INVIDIOUS_COMPANION_KEY:?Set INVIDIOUS_COMPANION_KEY in invidious-backend/.env}
     restart: unless-stopped
     networks:
       - zentube_net
@@ -43,15 +43,13 @@ services:
           memory: 128M
 
   invidious:
-    image: quay.io/invidious/invidious:latest
+    image: quay.io/invidious/invidious:2026.12.14-1ee5530
     container_name: invidious
     depends_on:
       db:
         condition: service_healthy
       invidious-companion:
         condition: service_started
-    volumes:
-      - ./config.yaml:/invidious/config/config.yaml:ro
     environment:
       INVIDIOUS_CONFIG: |
         db:
@@ -59,25 +57,27 @@ services:
           port: 5432
           dbname: invidious
           user: invidious
-          password: invidious_password
-          max_open_connections: 50
-          max_idle_connections: 20
+          password: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in invidious-backend/.env}"
         check_tables: true
-        enable_api: true
-        sign_in: true
+        login_enabled: true
         registration_enabled: true
-        captcha: false
-        proxy_videos: true
-        local: true
-        domain: "proxy.villier.org"
+        captcha_enabled: true
+        domain: "${INVIDIOUS_DOMAIN:?Set INVIDIOUS_DOMAIN in invidious-backend/.env}"
+        external_port: 443
         https_only: true
-        hmac_key: "b109f3835764b884090b8f1722883076a59560f78dcd70ad11f9746b1007831f"
-        invidious_companion_key: "Abc123XYZ789qwe0"
+        hmac_key: "${INVIDIOUS_HMAC_KEY:?Set INVIDIOUS_HMAC_KEY in invidious-backend/.env}"
+        invidious_companion_key: "${INVIDIOUS_COMPANION_KEY:?Set INVIDIOUS_COMPANION_KEY in invidious-backend/.env}"
         invidious_companion:
           - private_url: "http://invidious-companion:8282/companion"
     restart: unless-stopped
     networks:
       - zentube_net
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:3000/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
     deploy:
       resources:
         limits:
@@ -88,7 +88,7 @@ services:
           memory: 512M
 
   caddy:
-    image: caddy:2-alpine
+    image: caddy:2.10.2-alpine
     container_name: zentube_caddy
     ports:
       - "80:80"
@@ -98,8 +98,12 @@ services:
       - ./logs/caddy:/var/log/caddy
       - caddy_data:/data
       - caddy_config:/config
+    environment:
+      INVIDIOUS_DOMAIN: ${INVIDIOUS_DOMAIN:?Set INVIDIOUS_DOMAIN in invidious-backend/.env}
+      ZENTUBE_ORIGIN: ${ZENTUBE_ORIGIN:?Set ZENTUBE_ORIGIN in invidious-backend/.env}
     depends_on:
-      - invidious
+      invidious:
+        condition: service_healthy
     restart: unless-stopped
     networks:
       - zentube_net

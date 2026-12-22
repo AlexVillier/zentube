@@ -33,82 +33,26 @@ ZenTube decouples audio and video streams using direct adaptive format streams f
 
 ## 🛠️ Step-by-Step Guide: Setting Up a ZenTube-Compatible Invidious Backend
 
-To stream videos smoothly without CORS or proxy errors, ZenTube requires an Invidious backend instance that has **API requests enabled** and **sig-decryption/local proxying** correctly configured. 
+The repository includes a pinned Docker Compose deployment in `invidious-backend/`, with PostgreSQL, Invidious Companion, and Caddy providing HTTPS and CORS for the ZenTube frontend.
 
-The easiest and most reliable way to host your own Invidious instance is using **Docker Compose**.
-
-### Step 1: Prepare Your Server Environment
-1. Ensure your server or local machine has **Docker** and **Docker Compose** installed.
-2. Create a new directory for your Invidious deployment:
+1. Install Docker Engine and the Docker Compose plugin, and point a DNS record for your Invidious host to the server.
+2. Configure secrets and hostnames:
    ```bash
-   mkdir zentube-invidious && cd zentube-invidious
+   cd invidious-backend
+   cp .env.example .env
+   openssl rand -hex 32
+   openssl rand -hex 32
+   openssl rand -hex 8
+   ```
+   Put the three generated values into `POSTGRES_PASSWORD`, `INVIDIOUS_HMAC_KEY`, and `INVIDIOUS_COMPANION_KEY` in `.env`, respectively. The companion key must be exactly 16 characters. Set `INVIDIOUS_DOMAIN` to the backend hostname (without a scheme) and `ZENTUBE_ORIGIN` to the exact ZenTube frontend origin (scheme and hostname, no path or trailing slash). Keep `.env` private. The checked-in Compose and Caddy files are the deployment configuration; edit `.env` rather than creating a second Invidious config file.
+3. Validate and start the services:
+   ```bash
+   docker compose config --quiet
+   docker compose up -d
+   docker compose ps
    ```
 
-### Step 2: Create the `docker-compose.yml` File
-Create a `docker-compose.yml` file using your favorite text editor and paste the following configuration:
-
-```yaml
-version: '3.8'
-
-services:
-  invidious:
-    image: quay.io/invidious/invidious:latest
-    container-name: invidious-server
-    restart: unless-stopped
-    ports:
-      - "3000:3000"
-    environment:
-      - INVIDIOUS_CONFIG='{"db":{"user":"invidious","password":"invidious_password","host":"postgres","dbname":"invidious"},"domain":"localhost:3000","http_proxy":""}'
-    depends_on:
-      - postgres
-
-  postgres:
-    image: postgres:15-alpine
-    restart: unless-stopped
-    environment:
-      - POSTGRES_USER=invidious
-      - POSTGRES_PASSWORD=invidious_password
-      - POSTGRES_DB=invidious
-    volumes:
-      - pgdata:/var/lib/postgresql/data
-
-volumes:
-  pgdata:
-```
-
-### Step 3: Configure Invidious for ZenTube Compatibility
-By default, Invidious requires specific flags enabled so ZenTube can fetch raw adaptive media URLs and route video chunks without CORS blocks. 
-
-Create a configuration file named `config.json` in the same directory:
-
-```json
-{
-  "db": {
-    "user": "invidious",
-    "password": "invidious_password",
-    "host": "postgres",
-    "dbname": "invidious"
-  },
-  "domain": "your-server-ip-or-domain.com",
-  "http_proxy": "",
-  "port": "3000",
-  "enable_api": true,
-  "sign_in": true,
-  "default_home": "popular",
-  "proxy_video": true
-}
-```
-
-*Important flags for ZenTube:*
-* `"enable_api": true`: Must be enabled so ZenTube can fetch JSON metadata and adaptive video/audio stream arrays (`/api/v1/videos/:id`).
-* `"proxy_video": true`: Ensures media segments route cleanly through your instance to bypass restrictive YouTube geo-blocks and CORS limitations.
-
-### Step 4: Launch Your Invidious Backend
-Run the following command to start your database and Invidious server in the background:
-```bash
-docker-compose up -d
-```
-You can verify the instance is running by opening `http://<your-server-ip>:3000` in your browser. *(Note: For production mobile PWA usage, it is strongly recommended to sit your Invidious instance behind an HTTPS reverse proxy like Nginx Proxy Manager, Caddy, or Cloudflare Tunnels).*
+Local account registration remains enabled with Invidious' built-in CAPTCHA. CORS allows only the configured ZenTube origin. Keep the Invidious and Companion image tags in `docker-compose.yml` pinned; update them deliberately and verify playback, history sync, and registration after upgrades. ZenTube requires `/api/v1/videos/:id`, so do not enable Invidious' option that disables abusable API endpoints.
 
 ---
 
