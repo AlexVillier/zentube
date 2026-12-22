@@ -3247,25 +3247,41 @@
       let videoFastRes = null;
       let resolveCombined = null;
       let settled = false;
+      const barrierController = new AbortController();
       const tStart = performance.now();
+      const abortBarrier = () => barrierController.abort();
+      if (signal) {
+        if (signal.aborted) {
+          barrierController.abort();
+        } else {
+          signal.addEventListener('abort', abortBarrier, { once: true });
+        }
+      }
 
       const combinedPromise = new Promise((resolve) => {
         resolveCombined = resolve;
       });
 
-      const checkBothResolved = () => {
-        if (settled || !audioFastRes || !videoFastRes) return;
+      const finishBarrier = () => {
+        if (settled) return;
         settled = true;
+        barrierController.abort();
+        if (signal) signal.removeEventListener('abort', abortBarrier);
         resolveCombined({
-          bothReady: Boolean(audioFastRes.ready && videoFastRes.ready),
-          audioRes: audioFastRes,
-          videoRes: videoFastRes,
+          bothReady: Boolean(audioFastRes?.ready && videoFastRes?.ready),
+          audioRes: audioFastRes || { ready: false, reason: 'aborted-after-peer-error' },
+          videoRes: videoFastRes || { ready: false, reason: 'aborted-after-peer-error' },
           elapsedMs: Math.round(performance.now() - tStart)
         });
       };
 
+      const checkBothResolved = () => {
+        if (settled || !audioFastRes || !videoFastRes) return;
+        finishBarrier();
+      };
+
       waitForElementReadyIndefinitely(
-        audioEl, 'Audio', sessionId, expectedVideoId, 2, signal
+        audioEl, 'Audio', sessionId, expectedVideoId, 2, barrierController.signal
       ).then((res) => {
         audioResolvedAt = performance.now();
         audioFastRes = res;
@@ -3274,11 +3290,12 @@
           `at +${((audioResolvedAt - tStart) / 1000).toFixed(2)}s; ` +
           (videoResolvedAt === null ? 'waiting for video to be ready...' : 'video already ready.')
         );
-        checkBothResolved();
+        if (!res.ready) finishBarrier();
+        else checkBothResolved();
       });
 
       waitForElementReadyIndefinitely(
-        videoEl, 'Video', sessionId, expectedVideoId, 2, signal
+        videoEl, 'Video', sessionId, expectedVideoId, 2, barrierController.signal
       ).then((res) => {
         videoResolvedAt = performance.now();
         videoFastRes = res;
@@ -3287,8 +3304,11 @@
           `at +${((videoResolvedAt - tStart) / 1000).toFixed(2)}s; ` +
           (audioResolvedAt === null ? 'waiting for audio to be ready...' : 'audio already ready.')
         );
-        checkBothResolved();
+        if (!res.ready) finishBarrier();
+        else checkBothResolved();
       });
+
+      if (signal?.aborted) finishBarrier();
 
       return combinedPromise;
     }
@@ -5311,6 +5331,10 @@
             `[SyncBarrier] Both streams did not reach readyState>=2 (video=${syncResult.videoRes.reason}, audio=${syncResult.audioRes.reason}).`,
             'error'
           );
+          if (isPlaybackSessionActive(sessionId, expectedVideoId)) {
+            showToast('The Invidious proxy returned an unplayable media stream. Check its video-proxy settings.');
+            teardownMediaElements();
+          }
           return;
         }
 
