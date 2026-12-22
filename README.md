@@ -6,7 +6,7 @@
 
 ## 🌟 Key Features
 
-* **Stutter-Free & Flash-Free ABR:** Employs a dual-element ping-pong video architecture and pre-roll native audio buffering to eliminate quality-switch flashes and playback hiccups.
+* **Stutter-Free & Flash-Free ABR:** Employs a dual-element ping-pong video architecture and pre-roll native audio buffering for seamless quality switches, and steps down when sustained decoder frame drops indicate the current resolution is too demanding.
 * **Native iOS Lock Screen & Control Center Integration:** Fully integrated with `navigator.mediaSession`, supporting 10-second skip buttons, live scrubbing, and hardware lock-screen controls.
 * **True PWA Experience:** Designed to run seamlessly in standalone mode (`apple-mobile-web-app-capable`) with dynamic safe-area-inset padding and immersive GPU fullscreen toggles.
 * **Subscriptions & Channel Feed:** Connect your Google account to sync live subscription feeds and browse channel upload playlists.
