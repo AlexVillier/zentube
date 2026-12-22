@@ -1570,7 +1570,7 @@
   <script src="https://accounts.google.com/gsi/client?v=20261112" async defer onload="initGoogleAuth()"></script>
 
   <script>
-    const APP_BUILD_VERSION = '1.13.2';
+    const APP_BUILD_VERSION = '1.13.3';
     const CONTROLS_AUTO_HIDE_MS = 3500;
     const INITIAL_STREAM_READY_TIMEOUT_MS = 7500;
     const POST_METADATA_READY_TIMEOUT_MS = 4500;
@@ -2240,6 +2240,7 @@
       stopWaveformVisualizer();
 
       currentVideoId = videoId;
+      playbackStartupCommitted = true;
       isOfflinePlaybackActive = true;
       isMasterAudioBuffering = false;
       wasPlayingBeforeBackground = false;
@@ -2896,6 +2897,7 @@
     let debugMode = getStoredString('zentube_debug_mode') === 'true';
     let currentVideoId = null;
     let playbackSessionId = 0;
+    let playbackStartupCommitted = false;
     let videoFetchController = null;
     let availableVideoFormats = [];
     let currentQualityIndex = 0;
@@ -3386,6 +3388,39 @@
         mediaEl.addEventListener('canplay', onDecodeReady);
         mediaEl.addEventListener('error', onDecodeError);
         if (signal) signal.addEventListener('abort', onAbort, { once: true });
+      });
+    }
+
+    function waitForMediaPlaying(mediaEl, sessionId, expectedVideoId, signal = null, timeoutMs = INITIAL_STREAM_READY_TIMEOUT_MS) {
+      return new Promise((resolve) => {
+        let settled = false;
+        let timer = null;
+
+        const finish = (started) => {
+          if (settled) return;
+          settled = true;
+          mediaEl.removeEventListener('playing', onPlaying);
+          mediaEl.removeEventListener('error', onError);
+          if (signal) signal.removeEventListener('abort', onAbort);
+          if (timer) clearTimeout(timer);
+          resolve(Boolean(started && isPlaybackSessionActive(sessionId, expectedVideoId) && !(signal && signal.aborted)));
+        };
+
+        const onPlaying = () => finish(true);
+        const onError = () => finish(false);
+        const onAbort = () => finish(false);
+
+        timer = setTimeout(() => finish(false), timeoutMs);
+        mediaEl.addEventListener('playing', onPlaying);
+        mediaEl.addEventListener('error', onError);
+        if (signal) {
+          if (signal.aborted) {
+            finish(false);
+            return;
+          }
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+        if (!isPlaybackSessionActive(sessionId, expectedVideoId)) finish(false);
       });
     }
 
@@ -3959,7 +3994,7 @@
       });
 
       audioEl.addEventListener('pause', () => {
-        if (isUserPaused || hasCompletedCurrentVideo || document.hidden || !currentVideoId || !audioEl.currentSrc) return;
+        if (!playbackStartupCommitted || isUserPaused || hasCompletedCurrentVideo || document.hidden || !currentVideoId || !audioEl.currentSrc) return;
         const duration = getEffectiveDuration(audioEl);
         if (audioEl.ended || (duration > 0 && audioEl.currentTime >= duration - END_OF_VIDEO_TOLERANCE_SEC)) {
           finalizeVideoEnded('tail-pause');
@@ -3986,6 +4021,10 @@
 
       audioEl.addEventListener('stalled', () => {
         if (isOfflinePlaybackActive || isUserPaused || hasCompletedCurrentVideo || document.hidden || !currentVideoId || !audioEl.currentSrc) return;
+        if (!playbackStartupCommitted) {
+          logVerbose('[MasterAudio] Initial stream stalled before video start; deferring playback recovery.', 'info');
+          return;
+        }
         const duration = getEffectiveDuration(audioEl);
         if (duration > 0 && audioEl.currentTime >= duration - END_OF_VIDEO_TOLERANCE_SEC) {
           finalizeVideoEnded('tail-stall');
@@ -4005,6 +4044,7 @@
       });
 
       audioEl.addEventListener('waiting', () => {
+        if (!playbackStartupCommitted) return;
         isMasterAudioBuffering = true;
         if (isOfflinePlaybackActive || isUserPaused || hasCompletedCurrentVideo || !currentVideoId || !audioEl.currentSrc) return;
         const activeVideo = document.getElementById(`pingpong-video-${activePlayerId}`);
@@ -4016,6 +4056,11 @@
 
       audioEl.addEventListener('playing', () => {
         isMasterAudioBuffering = false;
+        if (!playbackStartupCommitted) {
+          if (!audioEl.paused) audioEl.pause();
+          logVerbose('[MasterAudio] Suppressed playback before the video startup barrier completed.', 'warn');
+          return;
+        }
         if (!currentVideoId || !audioEl.currentSrc) return;
         const activeVideo = document.getElementById(`pingpong-video-${activePlayerId}`);
         if (activeVideo && activeVideo.currentSrc && !isUserPaused && !hasCompletedCurrentVideo && !document.hidden) {
@@ -4919,23 +4964,18 @@
 
       const drift = activeVideo.currentTime - masterTime;
       const absDrift = Math.abs(drift);
+      if (activeVideo.playbackRate !== 1.0) {
+        activeVideo.playbackRate = 1.0;
+      }
 
       if (absDrift <= 0.08) {
-        if (activeVideo.playbackRate !== 1.0) {
-          activeVideo.playbackRate = 1.0;
-        }
+        return;
       } else if (absDrift >= 0.35) {
         if (now - lastHardSnapTime >= HARD_SNAP_COOLDOWN_MS) {
           lastHardSnapTime = now;
           const prevVideoCt = activeVideo.currentTime;
           activeVideo.currentTime = masterTime;
-          activeVideo.playbackRate = 1.0;
           logVerbose(`[ClockLock] Snapped video (${(drift * 1000).toFixed(0)}ms; vid=${prevVideoCt.toFixed(2)}s -> aud=${masterTime.toFixed(2)}s) to master audio clock.`);
-        }
-      } else {
-        const targetRate = drift > 0 ? 0.94 : 1.06;
-        if (activeVideo.playbackRate !== targetRate) {
-          activeVideo.playbackRate = targetRate;
         }
       }
     }
@@ -5195,6 +5235,7 @@
       if (dlBtn) dlBtn.style.display = 'flex';
 
       currentVideoId = videoId;
+      playbackStartupCommitted = false;
       currentQualityIndex = 0;
       activePlayerId = '1';
       isHandoffInProgress = false;
@@ -5407,6 +5448,7 @@
           return;
         }
 
+        audioEl.pause();
         const duration = getEffectiveDuration(audioEl);
         const safeResumeTime = (duration > 0 && startOffset < duration - 5) ? startOffset : 0;
         if (safeResumeTime > 0) {
@@ -5426,6 +5468,7 @@
         }
 
         if (!document.hidden) {
+          const videoStartedPromise = waitForMediaPlaying(activeVideo, sessionId, expectedVideoId, abortSignal);
           try {
             activeVideo.currentTime = audioEl.currentTime;
             if ('requestVideoFrameCallback' in activeVideo) {
@@ -5438,10 +5481,22 @@
               });
             }
             await activeVideo.play();
-            logVerbose(`[Play:Video] Started at ct=${activeVideo.currentTime.toFixed(2)}s (rs=${activeVideo.readyState})`);
           } catch (vidPlayErr) {
             logVerbose(`Video init play warning: ${vidPlayErr?.message || vidPlayErr}`, 'warn');
           }
+          const videoStarted = await videoStartedPromise;
+          if (!isPlaybackSessionActive(sessionId, expectedVideoId) || isUserPaused) {
+            activeVideo.removeEventListener('playing', onFirstFramePlaying);
+            return;
+          }
+          if (!videoStarted) {
+            activeVideo.pause();
+            activeVideo.removeEventListener('playing', onFirstFramePlaying);
+            logVerbose('Video did not enter playback; keeping master audio paused.', 'error');
+            showToast('The video stream could not start. Please try again.');
+            return;
+          }
+          logVerbose(`[Play:Video] Started at ct=${activeVideo.currentTime.toFixed(2)}s (rs=${activeVideo.readyState})`);
         }
 
         if (!isPlaybackSessionActive(sessionId, expectedVideoId) || isUserPaused) {
@@ -5449,6 +5504,7 @@
           return;
         }
 
+        playbackStartupCommitted = true;
         try {
           await audioEl.play();
           logVerbose(`[Play:Audio] Started at ct=${audioEl.currentTime.toFixed(2)}s (sync offset=${((activeVideo.currentTime - audioEl.currentTime) * 1000).toFixed(0)}ms)`);
