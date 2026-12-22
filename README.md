@@ -39,7 +39,7 @@ The repository includes a pinned Docker Compose deployment in `invidious-backend
 2. Configure secrets and hostnames:
    ```bash
    cd invidious-backend
-   cp .env.example .env
+   cp zentube-invidious.env.example .env
    openssl rand -hex 32
    openssl rand -hex 32
    openssl rand -hex 8
